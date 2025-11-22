@@ -1,0 +1,1289 @@
+import tkinter as tk
+from tkinter import ttk, messagebox, filedialog
+import numpy as np
+import pandas as pd
+from sklearn.ensemble import RandomForestRegressor, GradientBoostingRegressor
+from sklearn.linear_model import LinearRegression
+from sklearn.tree import DecisionTreeRegressor
+from sklearn.svm import SVR
+from sklearn.neighbors import KNeighborsRegressor
+from sklearn.neural_network import MLPRegressor
+from sklearn.preprocessing import StandardScaler
+from sklearn.metrics import r2_score, mean_absolute_error, mean_squared_error
+from sklearn.model_selection import train_test_split
+from xgboost import XGBRegressor
+import pickle
+from scipy.optimize import minimize
+from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+import matplotlib.pyplot as plt
+import seaborn as sns
+from reportlab.lib.pagesizes import letter
+from reportlab.pdfgen import canvas
+import os 
+
+# Global variables
+model = None
+scaler = None
+data = None
+X_test_scaled = None
+y_test = None
+model_comparison_tree = None
+mix_design_tree = None
+
+def calculate_strength():
+    """
+    Calculate the predicted strength based on input values.
+    """
+    global model, scaler
+    
+    if model is None or scaler is None:
+        messagebox.showerror("Error", "Please train or load a model first.")
+        return
+
+    try:
+        # Get values from entries
+        wc = float(wc_ratio_entry.get())
+        eps = float(eps_volume_entry.get())
+        cement = float(cement_entry.get())
+        water = float(water_entry.get())
+        sand = float(sand_entry.get())
+        coarse = float(coarse_agg_entry.get())
+
+        # Create input array
+        X_input = np.array([[wc, eps, cement, water, sand, coarse]])
+        
+        # Scale the input
+        X_scaled = scaler.transform(X_input)
+        
+        # Make prediction
+        strength = model.predict(X_scaled)[0]
+        
+        messagebox.showinfo("Predicted Strength", 
+                          f"Predicted 28-day Compressive Strength: {strength:.2f} MPa")
+        
+    except ValueError:
+        messagebox.showerror("Error", "Please enter valid numerical values for all fields.")
+    except Exception as e:
+        messagebox.showerror("Error", f"An error occurred: {str(e)}")
+
+def generate_mix_designs_with_table():
+    """
+    Generate and display optimal mix designs based on target strength.
+    """
+    global model, scaler
+    
+    if model is None or scaler is None:
+        messagebox.showerror("Error", "Please train or load a model first.")
+        return
+
+    try:
+        target_strength = float(target_strength_entry.get())
+        tolerance = float(tolerance_entry.get())
+        
+        # Create results window
+        results_window = tk.Toplevel()
+        results_window.title("Generated Mix Designs")
+        results_window.geometry("800x600")
+        
+        # Create Treeview
+        columns = ("W/C", "EPS (%)", "Cement", "Water", "Sand", "Coarse", "Strength")
+        tree = ttk.Treeview(results_window, columns=columns, show="headings")
+        
+        # Configure columns
+        for col in columns:
+            tree.heading(col, text=col)
+            tree.column(col, width=100, anchor="center")
+        
+        tree.pack(padx=10, pady=10, fill="both", expand=True)
+        
+        # Define optimization constraints
+        bounds = [
+            (0.3, 0.6),    # W/C ratio
+            (0, 30),       # EPS volume
+            (300, 500),    # Cement
+            (150, 250),    # Water
+            (600, 1000),   # Sand
+            (800, 1200),   # Coarse aggregate
+        ]
+        
+        def objective(x):
+            X_scaled = scaler.transform([x])
+            pred_strength = model.predict(X_scaled)[0]
+            return abs(pred_strength - target_strength)
+        
+        # Generate multiple mix designs
+        n_attempts = 10
+        successful_designs = []
+        
+        for _ in range(n_attempts):
+            # Random starting point
+            x0 = [np.random.uniform(low, high) for low, high in bounds]
+            
+            # Optimize
+            result = minimize(objective, x0, bounds=bounds, method='L-BFGS-B')
+            
+            if result.success:
+                design = result.x
+                strength = model.predict(scaler.transform([design]))[0]
+                
+                if abs(strength - target_strength) <= tolerance:
+                    successful_designs.append((design, strength))
+        
+        # Display results
+        for i, (design, strength) in enumerate(successful_designs):
+            tree.insert("", "end", values=(
+                f"{design[0]:.2f}",      # W/C
+                f"{design[1]:.1f}",      # EPS
+                f"{design[2]:.0f}",      # Cement
+                f"{design[3]:.0f}",      # Water
+                f"{design[4]:.0f}",      # Sand
+                f"{design[5]:.0f}",      # Coarse
+                f"{strength:.1f}"        # Predicted Strength
+            ))
+        
+        if not successful_designs:
+            messagebox.showinfo("Results", 
+                              "No mix designs found within the specified tolerance. Try increasing the tolerance or adjusting the target strength.")
+        
+    except ValueError:
+        messagebox.showerror("Error", "Please enter valid numerical values for target strength and tolerance.")
+    except Exception as e:
+        messagebox.showerror("Error", f"An error occurred: {str(e)}")
+
+def show_model_values(r2, mae, mse):
+    """
+    Display the model's evaluation metrics and parameters in a new window.
+    """
+    if model is None:
+        messagebox.showerror("Error", "No trained model to display.")
+        return
+
+    values_window = tk.Toplevel()
+    values_window.title("Model Details")
+    ttk.Label(values_window, text="Model Evaluation Metrics:", font=("Arial", 12, "bold")).pack(pady=10)
+    ttk.Label(values_window, text=f"R² Score: {r2:.3f}").pack(pady=5)
+    ttk.Label(values_window, text=f"Mean Absolute Error (MAE): {mae:.3f}").pack(pady=5)
+    ttk.Label(values_window, text=f"Mean Squared Error (MSE): {mse:.3f}").pack(pady=5)
+
+    ttk.Label(values_window, text="Model Parameters:", font=("Arial", 12, "bold")).pack(pady=10)
+    param_frame = ttk.Frame(values_window)
+    param_frame.pack()
+
+    try:
+        params = model.get_params()
+        for param, value in params.items():
+            ttk.Label(param_frame, text=f"{param}: {value}").pack(anchor="w")
+    except AttributeError:
+        ttk.Label(values_window, text="Model parameters are not available for this model type.").pack(pady=5)
+
+def train_selected_model():
+    """
+    Train the selected model.
+    """
+    train_model(selected_only=True)
+
+def train_all_models():
+    """
+    Train all models and display their evaluation metrics.
+    Also sets the selected model as the active model.
+    """
+    global model, scaler, data, X_test_scaled, y_test
+
+    file_path = filedialog.askopenfilename(filetypes=[("CSV Files", "*.csv")])
+    if not file_path:
+        return
+
+    try:
+        data = pd.read_csv(file_path, encoding='latin1')
+
+        # Check if all required columns are present
+        required_columns = ['Compressive strength 28 days (MPa)']
+        if not all(col in data.columns for col in required_columns):
+            messagebox.showerror("Error", "The CSV file must contain the 'Compressive strength 28 days (MPa)' column.")
+            return
+
+        X = data[['W/C', 'EPS volume (%)', 'Cement (kg/m³)', 'Water (kg/m³)', 'Sand (kg/m³)', 'Coarse agg (kg/m³)']]
+        y = data['Compressive strength 28 days (MPa)']
+
+        # Split data into training + validation (80%) and testing (20%)
+        X_temp, X_test, y_temp, y_test = train_test_split(X, y, test_size=0.2, random_state=42)
+
+        # Scale the data
+        scaler = StandardScaler()
+        
+        
+        X_test_scaled = scaler.transform(X_test)
+
+        # List of all models
+        models = {
+            "RandomForest": RandomForestRegressor(random_state=42, n_estimators=100),
+            "XGBoost": XGBRegressor(random_state=42, n_estimators=100),
+            "LinearRegression": LinearRegression(),
+            "DecisionTree": DecisionTreeRegressor(random_state=42),
+            "GradientBoosting": GradientBoostingRegressor(random_state=42, n_estimators=100),
+            "SVM": SVR(),
+            "KNN": KNeighborsRegressor(n_neighbors=5),
+            "ANN": MLPRegressor(hidden_layer_sizes=(100, 100), max_iter=500, random_state=42)
+        }
+
+        results = []
+        for name, model_instance in models.items():
+            
+
+            # Evaluate the model
+            y_pred_test = model_instance.predict(X_test_scaled)
+            r2_test = r2_score(y_test, y_pred_test)
+            mae_test = mean_absolute_error(y_test, y_pred_test)
+            mse_test = mean_squared_error(y_test, y_pred_test)
+
+            results.append({
+                "Model": name,
+                "R² (Test)": r2_test,
+                "MAE (Test)": mae_test,
+                "MSE (Test)": mse_test
+            })
+
+        # Set the currently selected model as the active model
+        selected_model_type = model_type_var.get()
+        global model
+        model = models[selected_model_type]
+
+        # Update the status text if it exists
+        try:
+            status_text = [child for child in status_frame.winfo_children() if isinstance(child, tk.Text)][0] # type: ignore
+            status_text.config(state="normal")
+            status_text.delete("1.0", "end")
+            status_text.insert("1.0", f"Active model: {selected_model_type}\nReady for predictions.")
+            status_text.config(state="disabled")
+        except:
+            pass
+
+        display_model_results(results)
+
+    except Exception as e:
+        messagebox.showerror("Error", f"An error occurred: {str(e)}")
+
+def train_model(selected_only=True):
+    """
+    Train the selected model or all models.
+    """
+    global model, scaler, data, X_test_scaled, y_test
+
+    file_path = filedialog.askopenfilename(filetypes=[("CSV Files", "*.csv")])
+    if not file_path:
+        return
+
+    try:
+        data = pd.read_csv(file_path, encoding='latin1')
+
+        # Check if all required columns are present
+        required_columns = ['Compressive strength 28 days (MPa)']
+        if not all(col in data.columns for col in required_columns):
+            messagebox.showerror("Error", "The CSV file must contain the 'Compressive strength 28 days (MPa)' column.")
+            return
+
+        X = data[['W/C', 'EPS volume (%)', 'Cement (kg/m³)', 'Water (kg/m³)', 'Sand (kg/m³)', 'Coarse agg (kg/m³)']]
+        y = data['Compressive strength 28 days (MPa)']
+
+        # Split data into training + validation (80%) and testing (20%)
+        X_temp, X_test, y_temp, y_test = train_test_split(X, y, test_size=0.2, random_state=42)
+
+        # Split the remaining 80% into training (70%) and validation (10%)
+        X_train, X_val, y_train, y_val = train_test_split(X_temp, y_temp, test_size=0.125, random_state=42)
+
+        # Scale the data
+        scaler = StandardScaler()
+        X_train_scaled = scaler.fit_transform(X_train)
+        X_val_scaled = scaler.transform(X_val)
+        X_test_scaled = scaler.transform(X_test)
+
+        # List of all models
+        models = {
+            "RandomForest": RandomForestRegressor(random_state=42, n_estimators=100),
+            "XGBoost": XGBRegressor(random_state=42, n_estimators=100),
+            "LinearRegression": LinearRegression(),
+            "DecisionTree": DecisionTreeRegressor(random_state=42),
+            "GradientBoosting": GradientBoostingRegressor(random_state=42, n_estimators=100),
+            "SVM": SVR(),
+            "KNN": KNeighborsRegressor(n_neighbors=5),
+            "ANN": MLPRegressor(hidden_layer_sizes=(100, 100), max_iter=500, random_state=42)
+        }
+
+        if selected_only:
+            model_type = model_type_var.get()
+            model = models[model_type]
+            model.fit(X_train_scaled, y_train)
+
+            # Evaluate the model
+            y_pred_val = model.predict(X_val_scaled)
+            r2_val = r2_score(y_val, y_pred_val)
+            mae_val = mean_absolute_error(y_val, y_pred_val)
+            mse_val = mean_squared_error(y_val, y_pred_val)
+
+            y_pred_test = model.predict(X_test_scaled)
+            r2_test = r2_score(y_test, y_pred_test)
+            mae_test = mean_absolute_error(y_test, y_pred_test)
+            mse_test = mean_squared_error(y_test, y_pred_test)
+
+            messagebox.showinfo(
+                "Training Complete",
+                f"Selected Model: {model_type}\n\n"
+                f"Validation Set Evaluation:\nR² Score: {r2_val:.3f}\nMAE: {mae_val:.3f}\nMSE: {mse_val:.3f}\n\n"
+                f"Testing Set Evaluation:\nR² Score: {r2_test:.3f}\nMAE: {mae_test:.3f}\nMSE: {mse_test:.3f}"
+            )
+            show_model_values(r2_test, mae_test, mse_test)
+
+        else:
+            results = []
+            for name, model_instance in models.items():
+                model_instance.fit(X_train_scaled, y_train)
+
+                # Evaluate the model
+                y_pred_val = model_instance.predict(X_val_scaled)
+                r2_val = r2_score(y_val, y_pred_val)
+                mae_val = mean_absolute_error(y_val, y_pred_val)
+                mse_val = mean_squared_error(y_val, y_pred_val)
+
+                y_pred_test = model_instance.predict(X_test_scaled)
+                r2_test = r2_score(y_test, y_pred_test)
+                mae_test = mean_absolute_error(y_test, y_pred_test)
+                mse_test = mean_squared_error(y_test, y_pred_test)
+
+                results.append({
+                    "Model": name,
+                    "R² (Validation)": r2_val,
+                    "MAE (Validation)": mae_val,
+                    "MSE (Validation)": mse_val,
+                    "R² (Test)": r2_test,
+                    "MAE (Test)": mae_test,
+                    "MSE (Test)": mse_test
+                })
+
+            display_model_results(results)
+
+    except Exception as e:
+        messagebox.showerror("Error", f"An error occurred: {str(e)}")
+
+def display_model_results(results):
+    """
+    Display the results for all models in a new window.
+    """
+    results_window = tk.Toplevel()
+    results_window.title("Model Results")
+    results_window.geometry("900x400")
+
+    columns = ["Model", "R² (Validation)", "MAE (Validation)", "MSE (Validation)", 
+              "R² (Test)", "MAE (Test)", "MSE (Test)"]
+
+    tree = ttk.Treeview(results_window, columns=columns, show="headings", selectmode="browse")
+    tree.pack(expand=True, fill="both", padx=10, pady=10)
+
+    for col in columns:
+        tree.heading(col, text=col)
+        tree.column(col, anchor="center", width=120)
+
+    for result in results:
+        tree.insert("", "end", values=(
+            result["Model"],
+            f"{result['R² (Validation)']:.3f}",
+            f"{result['MAE (Validation)']:.3f}",
+            f"{result['MSE (Validation)']:.3f}",
+            f"{result['R² (Test)']:.3f}",
+            f"{result['MAE (Test)']:.3f}",
+            f"{result['MSE (Test)']:.3f}"
+        ))
+
+def save_model():
+    """
+    Save the trained model and scaler to a file.
+    """
+    if model is None or scaler is None:
+        messagebox.showerror("Error", "No trained model found to save.")
+        return
+
+    file_path = filedialog.asksaveasfilename(defaultextension=".pkl", 
+                                            filetypes=[("Pickle Files", "*.pkl")])
+    if not file_path:
+        return
+
+    with open(file_path, "wb") as f:
+        pickle.dump({"model": model, "scaler": scaler}, f)
+
+    messagebox.showinfo("Success", "Model and scaler saved successfully!")
+
+def load_model():
+    """
+    Load a saved model and scaler from a file.
+    """
+    global model, scaler
+
+    file_path = filedialog.askopenfilename(filetypes=[("Pickle Files", "*.pkl")])
+    if not file_path:
+        return
+
+    try:
+        with open(file_path, "rb") as f:
+            data = pickle.load(f)
+            model = data["model"]
+            scaler = data["scaler"]
+
+        messagebox.showinfo("Success", "Model and scaler loaded successfully!")
+    except Exception as e:
+        messagebox.showerror("Error", f"Failed to load model: {str(e)}")
+
+    # Add the missing plot functions here, before create_graphs_tab().
+
+def plot_pairplot():
+    """
+    Generate and display the pairplot for the dataset.
+    """
+    if data is None:
+        messagebox.showerror("Error", "Load data first to generate a pairplot.")
+        return
+    sns.pairplot(data, diag_kind="kde", corner=True, palette="husl")
+    plt.show()
+
+def plot_predicted_vs_actual():
+    """
+    Generate and display the predicted vs actual plot.
+    """
+    if model is None or X_test_scaled is None:
+        messagebox.showerror("Error", "Train a model first to view this graph.")
+        return
+    y_pred = model.predict(X_test_scaled)
+    fig, ax = plt.subplots(figsize=(10, 8))
+    ax.scatter(y_test, y_pred, alpha=0.6, label="Predicted vs Actual")
+    ax.plot([y_test.min(), y_test.max()], [y_test.min(), y_test.max()],
+            linestyle="--", color="red", label="Perfect Fit")
+    ax.set_title("Predicted vs Actual")
+    ax.set_xlabel("Actual")
+    ax.set_ylabel("Predicted")
+    ax.legend()
+    plt.show()
+
+def plot_residuals():
+    """
+    Generate and display the residuals distribution plot.
+    """
+    if model is None or X_test_scaled is None:
+        messagebox.showerror("Error", "Train a model first to view this graph.")
+        return
+    y_pred = model.predict(X_test_scaled)
+    residuals = y_test - y_pred
+    fig, ax = plt.subplots(figsize=(10, 8))
+    sns.histplot(residuals, kde=True, ax=ax, color="purple")
+    ax.set_title("Residuals Distribution")
+    ax.set_xlabel("Residuals")
+    plt.show()
+
+def plot_learning_curve():
+    """
+    Generate and display the learning curve plot.
+    """
+    if model is None:
+        messagebox.showerror("Error", "Train a model first to view the learning curve.")
+        return
+    from sklearn.model_selection import learning_curve
+    train_sizes, train_scores, val_scores = learning_curve(
+        model, X_test_scaled, y_test, cv=5, scoring="r2", n_jobs=-1
+    )
+    train_mean = np.mean(train_scores, axis=1)
+    train_std = np.std(train_scores, axis=1)
+    val_mean = np.mean(val_scores, axis=1)
+    val_std = np.std(val_scores, axis=1)
+
+    fig, ax = plt.subplots(figsize=(10, 8))
+    ax.plot(train_sizes, train_mean, label="Training Score", color="blue")
+    ax.plot(train_sizes, val_mean, label="Validation Score", color="green")
+    ax.fill_between(train_sizes, train_mean - train_std, train_mean + train_std, alpha=0.2, color="blue")
+    ax.fill_between(train_sizes, val_mean - val_std, val_mean + val_std, alpha=0.2, color="green")
+    ax.set_title("Learning Curve")
+    ax.set_xlabel("Training Set Size")
+    ax.set_ylabel("R² Score")
+    ax.legend()
+    plt.show()
+
+def plot_target_distribution():
+    """
+    Generate and display the target distribution plot.
+    """
+    if data is None:
+        messagebox.showerror("Error", "Load data first to view the target distribution.")
+        return
+    fig, ax = plt.subplots(figsize=(10, 8))
+    sns.histplot(data['Compressive strength 28 days (MPa)'], kde=True, ax=ax, color="teal")
+    ax.set_title("Target Variable Distribution")
+    ax.set_xlabel("Compressive Strength (MPa)")
+    ax.set_ylabel("Frequency")
+    plt.show()
+
+def plot_feature_correlation():
+    """
+    Generate and display the feature correlation plot with the target.
+    """
+    if data is None:
+        messagebox.showerror("Error", "Load data first to view feature correlations.")
+        return
+    target = 'Compressive strength 28 days (MPa)'
+    correlations = data.corr()[target].drop(target)
+    fig, ax = plt.subplots(figsize=(10, 8))
+    correlations.sort_values(ascending=False).plot.bar(ax=ax, color="coral")
+    ax.set_title("Feature Correlation with Target")
+    ax.set_xlabel("Features")
+    ax.set_ylabel("Correlation Coefficient")
+    plt.show()
+
+def plot_error_distribution():
+    """
+    Generate and display the error distribution plot.
+    """
+    if model is None or X_test_scaled is None:
+        messagebox.showerror("Error", "Train a model first to view error distribution.")
+        return
+    y_pred = model.predict(X_test_scaled)
+    errors = y_test - y_pred
+    fig, ax = plt.subplots(figsize=(10, 8))
+    sns.histplot(errors, kde=True, ax=ax, color="darkorange")
+    ax.set_title("Error Distribution")
+    ax.set_xlabel("Error (Actual - Predicted)")
+    ax.set_ylabel("Frequency")
+    plt.show()
+
+def plot_cumulative_error():
+    """
+    Generate and display the cumulative error plot.
+    """
+    if model is None or X_test_scaled is None:
+        messagebox.showerror("Error", "Train a model first to view cumulative error.")
+        return
+    y_pred = model.predict(X_test_scaled)
+    errors = np.abs(y_test - y_pred)
+    sorted_errors = np.sort(errors)
+    cumulative_error = np.cumsum(sorted_errors) / np.sum(sorted_errors)
+    fig, ax = plt.subplots(figsize=(10, 8))
+    ax.plot(sorted_errors, cumulative_error, label="Cumulative Error")
+    ax.set_title("Cumulative Error Curve")
+    ax.set_xlabel("Absolute Error")
+    ax.set_ylabel("Cumulative Percentage")
+    ax.legend()
+    plt.show()
+
+def plot_partial_dependence(feature_index=0):
+    """
+    Generate and display the partial dependence plot for a feature.
+    """
+    if model is None or X_test_scaled is None:
+        messagebox.showerror("Error", "Train a model first to view partial dependence.")
+        return
+    from sklearn.inspection import PartialDependenceDisplay
+    feature_names = ['W/C', 'EPS volume (%)', 'Cement (kg/m³)', 'Water (kg/m³)', 'Sand (kg/m³)', 'Coarse agg (kg/m³)']
+    fig, ax = plt.subplots(figsize=(10, 8))
+    PartialDependenceDisplay.from_estimator(model, X_test_scaled, features=[feature_index], feature_names=feature_names, ax=ax)
+    ax.set_title(f"Partial Dependence: {feature_names[feature_index]}")
+    plt.show()
+
+def save_graphs_to_pdf():
+    """
+    Generate a PDF file containing all the graphs.
+    """
+    if data is None or model is None or X_test_scaled is None:
+        messagebox.showerror("Error", "Please ensure that data is loaded and model is trained before generating PDF.")
+        return
+
+    # Ask for the save location
+    file_path = filedialog.asksaveasfilename(defaultextension=".pdf", filetypes=[("PDF Files", "*.pdf")])
+    if not file_path:
+        return
+
+    # Create a canvas for the PDF
+    c = canvas.Canvas(file_path, pagesize=letter)
+    width, height = letter
+
+    def save_graph_to_pdf(fig, title):
+        """
+        Save a figure to the PDF.
+        """
+        fig.savefig("temp_graph.png", dpi=300)  # Save figure as a temporary PNG
+        c.drawImage("temp_graph.png", 30, height - 500, width=width - 60, height=400)  # Position image on PDF
+        c.setFont("Helvetica", 12)
+        c.drawString(30, height - 530, title)  # Title for the graph
+        c.showPage()  # Add a new page for the next graph
+
+    # Correlation Matrix
+    fig, ax = plt.subplots(figsize=(10, 8))
+    sns.heatmap(data.corr(), annot=True, cmap="coolwarm", ax=ax)
+    ax.set_title("Correlation Matrix")
+    save_graph_to_pdf(fig, "Correlation Matrix")
+
+    # Pairplot
+    fig, ax = plt.subplots(figsize=(10, 8))
+    sns.pairplot(data, diag_kind="kde", corner=True, palette="husl")
+    ax.set_title("Pairplot")
+    save_graph_to_pdf(fig, "Pairplot")
+
+    # Predicted vs Actual
+    y_pred = model.predict(X_test_scaled)
+    fig, ax = plt.subplots(figsize=(10, 8))
+    ax.scatter(y_test, y_pred, alpha=0.6, label="Predicted vs Actual")
+    ax.plot([y_test.min(), y_test.max()], [y_test.min(), y_test.max()],
+            linestyle="--", color="red", label="Perfect Fit")
+    ax.set_title("Predicted vs Actual")
+    ax.set_xlabel("Actual")
+    ax.set_ylabel("Predicted")
+    ax.legend()
+    save_graph_to_pdf(fig, "Predicted vs Actual")
+
+    # Residuals Distribution
+    residuals = y_test - y_pred
+    fig, ax = plt.subplots(figsize=(10, 8))
+    sns.histplot(residuals, kde=True, ax=ax, color="purple")
+    ax.set_title("Residuals Distribution")
+    ax.set_xlabel("Residuals")
+    save_graph_to_pdf(fig, "Residuals Distribution")
+
+    # Learning Curve
+    from sklearn.model_selection import learning_curve
+    train_sizes, train_scores, val_scores = learning_curve(
+        model, X_test_scaled, y_test, cv=5, scoring="r2", n_jobs=-1
+    )
+    train_mean = np.mean(train_scores, axis=1)
+    train_std = np.std(train_scores, axis=1)
+    val_mean = np.mean(val_scores, axis=1)
+    val_std = np.std(val_scores, axis=1)
+
+    fig, ax = plt.subplots(figsize=(10, 8))
+    ax.plot(train_sizes, train_mean, label="Training Score", color="blue")
+    ax.plot(train_sizes, val_mean, label="Validation Score", color="green")
+    ax.fill_between(train_sizes, train_mean - train_std, train_mean + train_std, alpha=0.2, color="blue")
+    ax.fill_between(train_sizes, val_mean - val_std, val_mean + val_std, alpha=0.2, color="green")
+    ax.set_title("Learning Curve")
+    ax.set_xlabel("Training Set Size")
+    ax.set_ylabel("R² Score")
+    ax.legend()
+    save_graph_to_pdf(fig, "Learning Curve")
+
+    # Feature Correlation
+    correlations = data.corr()['Compressive strength 28 days (MPa)'].drop('Compressive strength 28 days (MPa)')
+    fig, ax = plt.subplots(figsize=(10, 8))
+    correlations.sort_values(ascending=False).plot.bar(ax=ax, color="coral")
+    ax.set_title("Feature Correlation with Target")
+    ax.set_xlabel("Features")
+    ax.set_ylabel("Correlation Coefficient")
+    save_graph_to_pdf(fig, "Feature Correlation")
+
+    # Error Distribution
+    errors = y_test - y_pred
+    fig, ax = plt.subplots(figsize=(10, 8))
+    sns.histplot(errors, kde=True, ax=ax, color="darkorange")
+    ax.set_title("Error Distribution")
+    ax.set_xlabel("Error (Actual - Predicted)")
+    save_graph_to_pdf(fig, "Error Distribution")
+
+    # Cumulative Error
+    sorted_errors = np.sort(np.abs(errors))
+    cumulative_error = np.cumsum(sorted_errors) / np.sum(sorted_errors)
+    fig, ax = plt.subplots(figsize=(10, 8))
+    ax.plot(sorted_errors, cumulative_error, label="Cumulative Error")
+    ax.set_title("Cumulative Error Curve")
+    ax.set_xlabel("Absolute Error")
+    ax.set_ylabel("Cumulative Percentage")
+    ax.legend()
+    save_graph_to_pdf(fig, "Cumulative Error")
+
+    # Partial Dependence
+    from sklearn.inspection import PartialDependenceDisplay
+    feature_names = ['W/C', 'EPS volume (%)', 'Cement (kg/m³)', 'Water (kg/m³)', 'Sand (kg/m³)', 'Coarse agg (kg/m³)']
+    fig, ax = plt.subplots(figsize=(10, 8))
+    PartialDependenceDisplay.from_estimator(model, X_test_scaled, features=[0], feature_names=feature_names, ax=ax)
+    ax.set_title(f"Partial Dependence: {feature_names[0]}")
+    save_graph_to_pdf(fig, "Partial Dependence")
+
+    # Save and close the PDF
+    c.save()
+    os.remove("temp_graph.png")  # Clean up the temporary image file
+    messagebox.showinfo("PDF Saved", "Graphs have been saved to a PDF successfully!")
+
+# Now, define the create_graphs_tab function below these functions.
+def create_custom_style():
+    """
+    Create a custom theme and styling for the application
+    """
+    style = ttk.Style()
+    
+    # Configure the main theme
+    style.theme_use('clam')
+    
+    # Configure colors
+    primary_color = "#1976D2"      # Blue
+    secondary_color = "#2196F3"    # Lighter Blue
+    accent_color = "#FFC107"       # Amber
+    text_color = "#212121"         # Dark Grey
+    light_color = "#F5F5F5"        # Light Grey
+    
+    # Configure fonts
+    heading_font = ("Helvetica", 14, "bold")
+    subheading_font = ("Helvetica", 12, "bold")
+    body_font = ("Helvetica", 10)
+    
+    # Configure ttk elements
+    style.configure("TFrame", background=light_color)
+    style.configure("TNotebook", background=light_color)
+    style.configure("TNotebook.Tab", background=light_color, foreground=text_color, padding=[10, 5], font=body_font)
+    style.map("TNotebook.Tab", background=[("selected", primary_color)], foreground=[("selected", "white")])
+    
+    style.configure("TLabel", background=light_color, foreground=text_color, font=body_font)
+    style.configure("Heading.TLabel", font=heading_font, foreground=primary_color)
+    style.configure("Subheading.TLabel", font=subheading_font, foreground=primary_color)
+    
+    style.configure("TButton", background=primary_color, foreground="white", font=body_font, padding=[10, 5])
+    style.map("TButton", background=[("active", secondary_color)])
+    
+    style.configure("Accent.TButton", background=accent_color, foreground=text_color)
+    style.map("Accent.TButton", background=[("active", "#FFD54F")])
+    
+    style.configure("TEntry", padding=[5, 5], font=body_font)
+    style.configure("TCombobox", padding=[5, 5], font=body_font)
+    
+    style.configure("TTreeview", font=body_font)
+    style.configure("TTreeview.Heading", font=subheading_font)
+    
+    return style
+
+
+def generate_mix_designs_with_table():
+    """
+    Generate and display optimal mix designs based on target strength.
+    """
+    global model, scaler, mix_design_tree
+    
+    if model is None or scaler is None:
+        messagebox.showerror("Error", "Please train or load a model first.")
+        return
+
+    try:
+        target_strength = float(target_strength_entry.get())
+        tolerance = float(tolerance_entry.get())
+        
+        # Create results window
+        results_window = tk.Toplevel()
+        results_window.title("Generated Mix Designs")
+        results_window.geometry("800x600")
+        
+        # Create Treeview
+        columns = ("W/C", "EPS (%)", "Cement", "Water", "Sand", "Coarse", "Strength")
+        tree = ttk.Treeview(results_window, columns=columns, show="headings")
+        
+        # Configure columns
+        for col in columns:
+            tree.heading(col, text=col)
+            tree.column(col, width=100, anchor="center")
+        
+        tree.pack(padx=10, pady=10, fill="both", expand=True)
+        
+        # Define optimization constraints
+        bounds = [
+            (0.3, 0.6),    # W/C ratio
+            (0, 30),       # EPS volume
+            (300, 500),    # Cement
+            (150, 250),    # Water
+            (600, 1000),   # Sand
+            (800, 1200),   # Coarse aggregate
+        ]
+        
+        def objective(x):
+            X_scaled = scaler.transform([x])
+            pred_strength = model.predict(X_scaled)[0]
+            return abs(pred_strength - target_strength)
+        
+        # Generate multiple mix designs
+        n_attempts = 10
+        successful_designs = []
+        
+        for _ in range(n_attempts):
+            # Random starting point
+            x0 = [np.random.uniform(low, high) for low, high in bounds]
+            
+            # Optimize
+            result = minimize(objective, x0, bounds=bounds, method='L-BFGS-B')
+            
+            if result.success:
+                design = result.x
+                strength = model.predict(scaler.transform([design]))[0]
+                
+                if abs(strength - target_strength) <= tolerance:
+                    successful_designs.append((design, strength))
+        
+        # Clear existing entries in the results tab treeview
+        for item in mix_design_tree.get_children():
+            mix_design_tree.delete(item)
+            
+        # Display results in both windows
+        for i, (design, strength) in enumerate(successful_designs):
+            values = (
+                f"{design[0]:.2f}",      # W/C
+                f"{design[1]:.1f}",      # EPS
+                f"{design[2]:.0f}",      # Cement
+                f"{design[3]:.0f}",      # Water
+                f"{design[4]:.0f}",      # Sand
+                f"{design[5]:.0f}",      # Coarse
+                f"{strength:.1f}"        # Predicted Strength
+            )
+            tree.insert("", "end", values=values)
+            mix_design_tree.insert("", "end", values=values)  # Update the Results tab
+        
+        if not successful_designs:
+            messagebox.showinfo("Results", 
+                              "No mix designs found within the specified tolerance. Try increasing the tolerance or adjusting the target strength.")
+        
+    except ValueError:
+        messagebox.showerror("Error", "Please enter valid numerical values for target strength and tolerance.")
+    except Exception as e:
+        messagebox.showerror("Error", f"An error occurred: {str(e)}")
+
+def display_model_results(results):
+    """
+    Display the results for all models in a new window and update the Results tab.
+    """
+    global model_comparison_tree
+    
+    # Clear existing entries in the treeview
+    for item in model_comparison_tree.get_children():
+        model_comparison_tree.delete(item)
+    
+    # Insert new results
+    for result in results:
+        model_comparison_tree.insert("", "end", values=(
+            result["Model"],
+            f"{result['R² (Validation)']:.3f}",
+            f"{result['MAE (Validation)']:.3f}",
+            f"{result['MSE (Validation)']:.3f}",
+            f"{result['R² (Test)']:.3f}",
+            f"{result['MAE (Test)']:.3f}",
+            f"{result['MSE (Test)']:.3f}"
+        ))
+    
+    # Also display in a separate window as before
+    results_window = tk.Toplevel()
+    results_window.title("Model Results")
+    results_window.geometry("900x400")
+
+    columns = ["Model", "R² (Validation)", "MAE (Validation)", "MSE (Validation)", 
+              "R² (Test)", "MAE (Test)", "MSE (Test)"]
+
+    tree = ttk.Treeview(results_window, columns=columns, show="headings", selectmode="browse")
+    tree.pack(expand=True, fill="both", padx=10, pady=10)
+
+    for col in columns:
+        tree.heading(col, text=col)
+        tree.column(col, anchor="center", width=120)
+
+    for result in results:
+        tree.insert("", "end", values=(
+            result["Model"],
+            f"{result['R² (Validation)']:.3f}",
+            f"{result['MAE (Validation)']:.3f}",
+            f"{result['MSE (Validation)']:.3f}",
+            f"{result['R² (Test)']:.3f}",
+            f"{result['MAE (Test)']:.3f}",
+            f"{result['MSE (Test)']:.3f}"
+        ))
+
+def create_main_tab(notebook):
+    """
+    Create the main tab with an enhanced layout
+    """
+    main_frame = ttk.Frame(notebook, padding=20)
+    notebook.add(main_frame, text="Mix Design")
+    
+    # Title and Description
+    header_frame = ttk.Frame(main_frame)
+    header_frame.pack(fill="x", pady=(0, 20))
+    
+    ttk.Label(header_frame, text="AI Concrete Mix Design Tool", style="Heading.TLabel").pack(anchor="w")
+    ttk.Label(header_frame, text="Optimize concrete mixes using machine learning").pack(anchor="w")
+    ttk.Separator(header_frame, orient="horizontal").pack(fill="x", pady=10)
+    
+    # Create a two-column layout
+    content_frame = ttk.Frame(main_frame)
+    content_frame.pack(fill="both", expand=True)
+    
+    # Left column - Input parameters
+    left_frame = ttk.Frame(content_frame, padding=(0, 0, 10, 0))
+    left_frame.pack(side="left", fill="both", expand=True)
+    
+    input_frame = ttk.LabelFrame(left_frame, text="Mix Parameters", padding=10)
+    input_frame.pack(fill="x", pady=5)
+    
+    # Create and organize input fields in two columns
+    input_fields = [
+        ("W/C Ratio:", "wc_ratio_entry"),
+        ("EPS Volume (%):", "eps_volume_entry"),
+        ("Cement (kg/m³):", "cement_entry"),
+        ("Water (kg/m³):", "water_entry"),
+        ("Sand (kg/m³):", "sand_entry"),
+        ("Coarse Aggregate (kg/m³):", "coarse_agg_entry")
+    ]
+    
+    for i, (label, var_name) in enumerate(input_fields):
+        row = i % 3
+        col = i // 3 * 2
+        
+        ttk.Label(input_frame, text=label).grid(row=row, column=col, sticky="e", padx=(5, 10), pady=8)
+        entry = ttk.Entry(input_frame, width=15)
+        entry.grid(row=row, column=col + 1, sticky="w", padx=5, pady=8)
+        globals()[var_name] = entry
+    
+    # Target strength frame
+    target_frame = ttk.LabelFrame(left_frame, text="Optimization Settings", padding=10)
+    target_frame.pack(fill="x", pady=10)
+    
+    ttk.Label(target_frame, text="Target Strength (MPa):").grid(row=0, column=0, sticky="e", padx=(5, 10), pady=8)
+    target_strength_entry = ttk.Entry(target_frame, width=15)
+    target_strength_entry.grid(row=0, column=1, sticky="w", padx=5, pady=8)
+    globals()["target_strength_entry"] = target_strength_entry
+    
+    ttk.Label(target_frame, text="Tolerance (± MPa):").grid(row=0, column=2, sticky="e", padx=(15, 10), pady=8)
+    tolerance_entry = ttk.Entry(target_frame, width=15)
+    tolerance_entry.grid(row=0, column=3, sticky="w", padx=5, pady=8)
+    globals()["tolerance_entry"] = tolerance_entry
+    
+    # Model selection frame
+    model_frame = ttk.LabelFrame(left_frame, text="Model Selection", padding=10)
+    model_frame.pack(fill="x", pady=10)
+    
+    model_type_var = tk.StringVar(value="RandomForest")
+    globals()["model_type_var"] = model_type_var
+    model_types = ["RandomForest", "XGBoost", "LinearRegression", "DecisionTree", 
+                   "GradientBoosting", "SVM", "KNN", "ANN"]
+    
+    ttk.Label(model_frame, text="Select Model:").grid(row=0, column=0, sticky="e", padx=(5, 10), pady=8)
+    model_menu = ttk.Combobox(model_frame, textvariable=model_type_var, values=model_types, state="readonly", width=20)
+    model_menu.grid(row=0, column=1, columnspan=3, sticky="w", padx=5, pady=8)
+    
+    # Right column - Actions panel
+    right_frame = ttk.Frame(content_frame)
+    right_frame.pack(side="right", fill="both", expand=True)
+    
+    # Model training frame
+    training_frame = ttk.LabelFrame(right_frame, text="Model Management", padding=10)
+    training_frame.pack(fill="x", pady=5)
+    
+    ttk.Button(training_frame, text="Train Selected Model", command=train_selected_model).grid(row=0, column=0, padx=5, pady=8, sticky="ew")
+    ttk.Button(training_frame, text="Train All Models", command=train_all_models).grid(row=0, column=1, padx=5, pady=8, sticky="ew")
+    ttk.Button(training_frame, text="Save Model", command=save_model).grid(row=1, column=0, padx=5, pady=8, sticky="ew")
+    ttk.Button(training_frame, text="Load Model", command=load_model).grid(row=1, column=1, padx=5, pady=8, sticky="ew")
+    
+    # Mix design frame
+    design_frame = ttk.LabelFrame(right_frame, text="Mix Design", padding=10)
+    design_frame.pack(fill="x", pady=10)
+    
+    ttk.Button(design_frame, text="Calculate Strength", command=calculate_strength, style="Accent.TButton").pack(fill="x", padx=5, pady=8)
+    ttk.Button(design_frame, text="Generate Optimal Mix Designs", command=generate_mix_designs_with_table, style="Accent.TButton").pack(fill="x", padx=5, pady=8)
+    
+    # Status frame with placeholder for model information
+    status_frame = ttk.LabelFrame(right_frame, text="Model Status", padding=10)
+    status_frame.pack(fill="both", expand=True, pady=10)
+    
+    status_text = tk.Text(status_frame, height=5, width=30, wrap="word", bg="#F8F8F8", font=("Helvetica", 9))
+    status_text.pack(fill="both", expand=True, padx=5, pady=5)
+    status_text.insert("1.0", "No model loaded. Train or load a model to begin.")
+    status_text.config(state="disabled")
+    
+    return main_frame
+
+def create_graphs_tab(notebook):
+    """
+    Create an enhanced graphs tab with better organization
+    """
+    graphs_frame = ttk.Frame(notebook, padding=20)
+    notebook.add(graphs_frame, text="Visualization")
+    
+    # Title and Description
+    header_frame = ttk.Frame(graphs_frame)
+    header_frame.pack(fill="x", pady=(0, 20))
+    
+    ttk.Label(header_frame, text="Data Visualization", style="Heading.TLabel").pack(anchor="w")
+    ttk.Label(header_frame, text="Explore model performance and data relationships").pack(anchor="w")
+    ttk.Separator(header_frame, orient="horizontal").pack(fill="x", pady=10)
+    
+    # Main content with sidebar and display area
+    content_frame = ttk.Frame(graphs_frame)
+    content_frame.pack(fill="both", expand=True)
+    
+    # Left sidebar with graph options
+    sidebar_frame = ttk.Frame(content_frame, width=200)
+    sidebar_frame.pack(side="left", fill="y", padx=(0, 20))
+    sidebar_frame.pack_propagate(False)  # Prevents the frame from shrinking
+    
+    ttk.Label(sidebar_frame, text="Select Visualization", style="Subheading.TLabel").pack(anchor="w", pady=(0, 10))
+    
+    def display_graph(fig):
+        """
+        Display the given matplotlib figure in the graph display frame.
+        """
+        # Clear the frame
+        for widget in graph_display_frame.winfo_children():
+            widget.destroy()
+
+        # Add the back button
+        back_button = ttk.Button(graph_display_frame, text="← Back to Graphs", command=show_graph_menu)
+        back_button.pack(side=tk.TOP, anchor="w", pady=5, padx=5)
+
+        # Display the graph
+        canvas = FigureCanvasTkAgg(fig, master=graph_display_frame)
+        canvas.draw()
+        canvas.get_tk_widget().pack(side=tk.TOP, fill=tk.BOTH, expand=True)
+        plt.close(fig)
+
+    def show_graph_menu():
+        """
+        Display the graph menu with all graph options.
+        """
+        graph_display_frame.pack_forget()  # Hide the graph display frame
+        graph_menu_frame.pack(fill="both", expand=True)  # type: ignore # Show the graph menu frame
+        
+    def plot_correlation_matrix():
+        if data is None:
+            messagebox.showerror("Error", "Load data first to generate a correlation matrix.")
+            return
+        fig, ax = plt.subplots(figsize=(10, 8))  # Adjusted graph size
+        sns.heatmap(data.corr(), annot=True, cmap="coolwarm", ax=ax)
+        ax.set_title("Correlation Matrix")
+        graph_menu_frame.pack_forget()  # type: ignore # Hide the graph menu
+        graph_display_frame.pack(fill="both", expand=True)  # Show the graph display
+        display_graph(fig)
+    # Organize graphs by category
+    categories = {
+        "Data Exploration": [
+            ("Correlation Matrix", plot_correlation_matrix),
+            ("Pairplot", plot_pairplot),
+            ("Target Distribution", plot_target_distribution)
+        ],
+        "Model Performance": [
+            ("Predicted vs Actual", plot_predicted_vs_actual),
+            ("Residuals", plot_residuals),
+            ("Learning Curve", plot_learning_curve)
+        ],
+        "Feature Analysis": [
+            ("Feature Correlation", plot_feature_correlation),
+            ("Error Distribution", plot_error_distribution),
+            ("Cumulative Error", plot_cumulative_error),
+            ("Partial Dependence", lambda: plot_partial_dependence(feature_index=0))
+        ]
+    }
+    
+    for category, graphs in categories.items():
+        category_frame = ttk.LabelFrame(sidebar_frame, text=category, padding=5)
+        category_frame.pack(fill="x", pady=5)
+        
+        for name, command in graphs:
+            ttk.Button(category_frame, text=name, command=command).pack(fill="x", padx=5, pady=2)
+    
+    ttk.Button(sidebar_frame, text="Save All Graphs to PDF", command=save_graphs_to_pdf, style="Accent.TButton").pack(fill="x", padx=5, pady=10)
+    
+    # Right area for displaying graphs
+    graph_display_frame = ttk.Frame(content_frame)
+    graph_display_frame.pack(side="right", fill="both", expand=True)
+    
+    # Initial message
+    initial_frame = ttk.Frame(graph_display_frame)
+    initial_frame.pack(fill="both", expand=True)
+    
+    ttk.Label(initial_frame, text="Select a visualization from the sidebar", font=("Helvetica", 12)).pack(expand=True)
+    
+    return graphs_frame
+
+def create_results_tab(notebook):
+    """
+    Create a new tab for displaying results and generated mix designs
+    """
+    global model_comparison_tree, mix_design_tree  # Make these global so other functions can access them
+    
+    results_frame = ttk.Frame(notebook, padding=20)
+    notebook.add(results_frame, text="Results")
+    
+    # Title and Description
+    header_frame = ttk.Frame(results_frame)
+    header_frame.pack(fill="x", pady=(0, 20))
+    
+    ttk.Label(header_frame, text="Model Results & Mix Designs", style="Heading.TLabel").pack(anchor="w")
+    ttk.Label(header_frame, text="View model comparison and optimized concrete mixes").pack(anchor="w")
+    ttk.Separator(header_frame, orient="horizontal").pack(fill="x", pady=10)
+    
+    # Notebook for different result types
+    results_notebook = ttk.Notebook(results_frame)
+    results_notebook.pack(fill="both", expand=True)
+    
+    # Model comparison tab
+    model_comparison_frame = ttk.Frame(results_notebook, padding=10)
+    results_notebook.add(model_comparison_frame, text="Model Comparison")
+    
+    columns = ["Model", "R² (Validation)", "MAE (Validation)", "MSE (Validation)", 
+              "R² (Test)", "MAE (Test)", "MSE (Test)"]
+    
+    model_comparison_tree = ttk.Treeview(model_comparison_frame, columns=columns, show="headings", selectmode="browse")
+    model_comparison_tree.pack(expand=True, fill="both", padx=5, pady=5)
+    
+    for col in columns:
+        model_comparison_tree.heading(col, text=col)
+        model_comparison_tree.column(col, anchor="center", width=120)
+    
+    # Add scrollbars
+    x_scrollbar = ttk.Scrollbar(model_comparison_frame, orient="horizontal", command=model_comparison_tree.xview)
+    x_scrollbar.pack(side="bottom", fill="x")
+    
+    y_scrollbar = ttk.Scrollbar(model_comparison_frame, orient="vertical", command=model_comparison_tree.yview)
+    y_scrollbar.pack(side="right", fill="y")
+    
+    model_comparison_tree.configure(xscrollcommand=x_scrollbar.set, yscrollcommand=y_scrollbar.set)
+    
+    # Generated mix designs tab
+    mix_design_frame = ttk.Frame(results_notebook, padding=10)
+    results_notebook.add(mix_design_frame, text="Optimized Mix Designs")
+    
+    mix_columns = ("W/C", "EPS (%)", "Cement", "Water", "Sand", "Coarse", "Strength")
+    mix_design_tree = ttk.Treeview(mix_design_frame, columns=mix_columns, show="headings", selectmode="browse")
+    mix_design_tree.pack(expand=True, fill="both", padx=5, pady=5)
+    
+    for col in mix_columns:
+        mix_design_tree.heading(col, text=col)
+        mix_design_tree.column(col, width=100, anchor="center")
+    
+    # Add scrollbars
+    mix_x_scrollbar = ttk.Scrollbar(mix_design_frame, orient="horizontal", command=mix_design_tree.xview)
+    mix_x_scrollbar.pack(side="bottom", fill="x")
+    
+    mix_y_scrollbar = ttk.Scrollbar(mix_design_frame, orient="vertical", command=mix_design_tree.yview)
+    mix_y_scrollbar.pack(side="right", fill="y")
+    
+    mix_design_tree.configure(xscrollcommand=mix_x_scrollbar.set, yscrollcommand=mix_y_scrollbar.set)
+    
+    # Add "Clear" buttons for each tab
+    ttk.Button(model_comparison_frame, text="Clear Results", 
+              command=lambda: clear_treeview(model_comparison_tree)).pack(pady=10)
+    
+    ttk.Button(mix_design_frame, text="Clear Mix Designs", 
+              command=lambda: clear_treeview(mix_design_tree)).pack(pady=10)
+    
+    return results_frame
+
+def clear_treeview(tree):
+    """
+    Clear all items from a treeview
+    """
+    for item in tree.get_children():
+        tree.delete(item)
+        
+def create_help_tab(notebook):
+    """
+    Create a help tab with usage instructions
+    """
+    help_frame = ttk.Frame(notebook, padding=20)
+    notebook.add(help_frame, text="Help")
+    
+    # Title
+    ttk.Label(help_frame, text="User Guide", style="Heading.TLabel").pack(anchor="w")
+    ttk.Separator(help_frame, orient="horizontal").pack(fill="x", pady=10)
+    
+    # Help content using Text widget for better formatting
+    help_text = tk.Text(help_frame, wrap="word", height=25, font=("Helvetica", 10))
+    help_text.pack(fill="both", expand=True, pady=10)
+    
+    # Add scrollbar
+    scrollbar = ttk.Scrollbar(help_text, command=help_text.yview)
+    scrollbar.pack(side="right", fill="y")
+    help_text.configure(yscrollcommand=scrollbar.set)
+    
+    # Help content
+    help_content = """
+# AI Concrete Mix Design Tool - User Guide
+
+## Getting Started
+1. Load your data by training a model or loading a previously saved one
+2. Enter mix parameters or use optimization to generate designs
+
+## Data Requirements
+The training data CSV file should contain the following columns:
+- W/C
+- EPS volume (%)
+- Cement (kg/m³)
+- Water (kg/m³)
+- Sand (kg/m³)
+- Coarse agg (kg/m³)
+- Compressive strength 28 days (MPa)
+
+## Model Training
+1. Select a model type from the dropdown
+2. Click "Train Selected Model" or "Train All Models" to compare
+3. Save your model for future use with "Save Model"
+
+## Predicting Strength
+1. Enter the mix parameters in the appropriate fields
+2. Click "Calculate Strength" to see the predicted strength
+
+## Generating Optimal Mix Designs
+1. Enter the target strength and tolerance
+2. Click "Generate Optimal Mix Designs" to see results
+
+## Visualization
+Use the Visualization tab to explore data relationships and model performance:
+- Data Exploration: Understand relationships in your data
+- Model Performance: Evaluate prediction quality
+- Feature Analysis: See which factors affect strength most
+
+## Results
+The Results tab displays:
+- Comparison of different model types
+- Generated optimal mix designs
+    """
+    
+    help_text.insert("1.0", help_content)
+    help_text.config(state="disabled")  # Make read-only
+    
+    return help_frame
+
+def main():
+    """
+    Main application setup with enhanced UI
+    """
+    global root, model_type_var, wc_ratio_entry, eps_volume_entry, cement_entry
+    global water_entry, sand_entry, coarse_agg_entry, target_strength_entry
+    global tolerance_entry
+    
+    # Initialize root window
+    root = tk.Tk()
+    root.title("AI Concrete Mix Design Tool")
+    root.geometry("1200x800")
+    root.minsize(1000, 700)
+    
+    # Set application icon (replace with your own icon file)
+    # root.iconbitmap("concrete_icon.ico")  # Uncomment if you have an icon
+    
+    # Apply custom styling
+    create_custom_style()
+    
+    # Create main notebook
+    notebook = ttk.Notebook(root)
+    notebook.pack(fill="both", expand=True, padx=5, pady=5)
+    
+    # Create tabs
+    create_main_tab(notebook)
+    create_graphs_tab(notebook)
+    create_results_tab(notebook)
+    create_help_tab(notebook)
+    
+    # Status bar at bottom
+    status_bar = ttk.Frame(root, relief="sunken", padding=(2, 2))
+    status_bar.pack(side="bottom", fill="x")
+    
+    status_label = ttk.Label(status_bar, text="Ready")
+    status_label.pack(side="left")
+    
+    version_label = ttk.Label(status_bar, text="v1.0")
+    version_label.pack(side="right")
+    
+    return root
+
+if __name__ == "__main__":
+    root = main()
+    root.mainloop()
